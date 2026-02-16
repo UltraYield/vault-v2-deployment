@@ -23,7 +23,8 @@ import {IMorpho, MarketParams, Id, Position} from "morpho-blue/src/interfaces/IM
 ///      - Adapter has its own independent timelock system
 ///      - Markets must have dead deposits (1e9 or 1e12 shares to 0xDEAD) before use
 ///
-///      After deployment, you must configure market caps for each market you want to use.
+///      The script configures one initial market end-to-end (liquidity adapter + caps + dead deposit checks).
+///      After deployment, configure additional markets/caps as needed.
 ///      See docs/build_own_script.md for market configuration details.
 ///
 ///      ============================================================================
@@ -43,34 +44,39 @@ import {IMorpho, MarketParams, Id, Position} from "morpho-blue/src/interfaces/IM
 ///      DEPLOYMENT PHASES OVERVIEW
 ///      ============================================================================
 ///      Phase 1:  Deploy VaultV2 instance via factory
-///      Phase 2:  Configure temporary permissions for deployment
-///      Phase 3:  Deploy MorphoMarketV1AdapterV2 via factory
-///      Phase 4:  Submit timelocked configuration changes
-///      Phase 5:  Execute immediate configuration changes + abdications
-///      Phase 6:  Set final role assignments (owner, curator, sentinel)
+///      Phase 2:  Set vault name and symbol
+///      Phase 3:  Configure temporary permissions for deployment
+///      Phase 4:  Deploy MorphoMarketV1AdapterV2 via factory
+///      Phase 5:  Submit timelocked configuration changes
+///      Phase 6:  Execute immediate configuration changes + abdications
 ///      Phase 7:  Configure market and liquidity adapter
 ///      Phase 8:  Execute vault dead deposit (inflation attack protection)
-///      Phase 9+: Configure timelocks via separate script
+///      Phase 9:  Configure fee recipients and fee rates
+///      Phase 10: Configure VaultV2 timelocks
+///      Phase 11: Configure adapter timelocks
+///      Phase 12: Set final role assignments (owner, curator, sentinel)
+///      Phase 13: Validate final deployment state
 ///      ============================================================================
 contract DeployVaultV2WithMarketAdapter is Script {
     uint256 constant DEAD_DEPOSIT_HIGH_DECIMALS = 1e9; // For assets with >= 10 decimals
     uint256 constant DEAD_DEPOSIT_LOW_DECIMALS = 1e12; // For assets with <= 9 decimals
     uint8 constant DECIMALS_THRESHOLD = 10;
     uint256 constant WAD = 1e18; // 1 unit given 18 decimals
+    uint128 constant MAX_UINT128 = type(uint128).max;
     address constant DEAD_ADDRESS = address(0xDEAD);
 
     /// @notice Configuration struct for deployment parameters
     /// @dev Each field serves a specific purpose in the deployment:
     ///
     ///      ROLE ADDRESSES:
-    ///      - vaultOwner: Final owner after deployment, has full administrative control
-    ///      - vaultCurator: Can manage vault parameters (caps, markets, etc.)
-    ///      - vaultAllocator: Can allocate/deallocate funds between adapters
-    ///      - vaultSentinel: Emergency role for protective actions (optional)
+    ///      - owner: Final owner after deployment, has full administrative control
+    ///      - curator: Can manage vault parameters (caps, markets, etc.)
+    ///      - allocator: Address expected to hold allocator permissions at the end
+    ///      - sentinel: Optional emergency role for protective actions
     ///
     ///      INFRASTRUCTURE:
-    ///      - loanToken: The underlying ERC20 token the vault accepts (e.g., USDC, WETH)
-    ///      - collateralToken: The underlying ERC20 token the vault accepts (e.g., USDC, WETH)
+    ///      - loanToken: Vault asset (underlying ERC20 accepted by the vault)
+    ///      - collateralToken: Expected collateral token of the initial Morpho market
     ///      - adapterRegistry: Morpho's registry that validates adapters
     ///      - vaultV2FactoryAddress: Factory contract for creating VaultV2 instances
     ///      - morphoMarketAdapterFactoryAddress: Factory for MorphoMarketV1AdapterV2
@@ -80,8 +86,13 @@ contract DeployVaultV2WithMarketAdapter is Script {
     ///      - collateralTokenCap: Maximum allocation to this collateral token
     ///      - marketCap: Maximum allocation to this specific market
     ///
-    ///      TIMELOCKS (MORPHO LISTING REQUIREMENT):
-    ///      - Configure via script/ConfigureVaultV2AndAdapterTimelocks.s.sol after deployment
+    ///      FEES:
+    ///      - performanceFee: Vault performance fee value
+    ///      - managementFee: Vault management fee value
+    ///      - feeRecipient: Recipient for both performance and management fees
+    ///
+    ///      TIMELOCKS:
+    ///      - Vault and adapter timelocks are configured in this script
     struct Config {
         string name;
         string symbol;
@@ -190,9 +201,12 @@ contract DeployVaultV2WithMarketAdapter is Script {
     /// @notice Read configuration from environment variables
     /// @return config Deployment configuration struct
     /// @dev Environment variables:
-    ///      Required: OWNER, LOAN_TOKEN, COLLATERAL_TOKEN, ADAPTER_REGISTRY, VAULT_V2_FACTORY, MORPHO_MARKET_V1_ADAPTER_V2_FACTORY
+    ///      Required:
+    ///      NAME, SYMBOL, DEPLOYER, OWNER, LOAN_TOKEN, COLLATERAL_TOKEN,
+    ///      ADAPTER_REGISTRY, VAULT_V2_FACTORY, MORPHO_MARKET_V1_ADAPTER_V2_FACTORY,
+    ///      MARKET_ID, COLLATERAL_TOKEN_CAP, MARKET_CAP,
+    ///      PERFORMANCE_FEE, MANAGEMENT_FEE, FEE_RECIPIENT
     ///      Optional: CURATOR, ALLOCATOR, SENTINEL (defaults to OWNER or address(0))
-    ///      Market: MARKET_ID, COLLATERAL_TOKEN_CAP, MARKET_CAP
     function readEnvironmentConfig() internal view returns (Config memory config) {
         config.name = vm.envString("NAME");
         config.symbol = vm.envString("SYMBOL");
@@ -305,7 +319,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
         configureAdapterTimelocks(adapter);
 
         console.log("12. Set final role assignments");
-        setFinalRoleAssignments(deployedVaultV2, config.owner, config.curator, config.sentinel);
+        setFinalRoleAssignments(deployedVaultV2, config.owner, config.curator, config.allocator, config.sentinel);
 
         vm.stopBroadcast();
 
@@ -378,7 +392,9 @@ contract DeployVaultV2WithMarketAdapter is Script {
         console.log("- Temporary curator assigned:", temporaryCurator);
     }
 
-    /// @notice Submit timelocked configuration changes (includes critical gates abdication)
+    /// @notice Submit configuration actions while timelocks are still zero
+    /// @dev Every state-changing call executed later in this script is submitted first so the
+    ///      queued operation is present before the corresponding direct call.
     function submitTimelockedConfigurationChanges(
         VaultV2 vault,
         address temporaryAllocator,
@@ -402,7 +418,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
         // Submit adapter and cap configurations
         bytes memory adapterIdData = abi.encode("this", adapter);
         vault.submit(abi.encodeCall(vault.addAdapter, (adapter)));
-        vault.submit(abi.encodeCall(vault.increaseAbsoluteCap, (adapterIdData, type(uint128).max)));
+        vault.submit(abi.encodeCall(vault.increaseAbsoluteCap, (adapterIdData, MAX_UINT128)));
         vault.submit(abi.encodeCall(vault.increaseRelativeCap, (adapterIdData, WAD)));
 
         // Submit abdication for setAdapterRegistry
@@ -415,8 +431,8 @@ contract DeployVaultV2WithMarketAdapter is Script {
         console.log("- Timelocked configuration changes submitted successfully");
     }
 
-    /// @notice Execute immediate configuration changes (includes critical gates abdication)
-    /// @dev Executes all configuration and abdications while timelock is still 0
+    /// @notice Execute initial configuration immediately (while timelock == 0)
+    /// @dev This applies adapter registry, allocator, adapter caps, and required abdications.
     function executeImmediateConfigurationChanges(
         VaultV2 vault,
         address temporaryAllocator,
@@ -437,10 +453,10 @@ contract DeployVaultV2WithMarketAdapter is Script {
 
         // Execute adapter-level cap configurations
         bytes memory adapterIdData = abi.encode("this", adapter);
-        vault.increaseAbsoluteCap(adapterIdData, type(uint128).max);
+        vault.increaseAbsoluteCap(adapterIdData, MAX_UINT128);
         vault.increaseRelativeCap(adapterIdData, WAD);
 
-        // Verify adapterRegistry is set bofore abdication
+        // Verify adapterRegistry is set before abdication
         require(vault.adapterRegistry() == registry, "adapterRegistry must be set to registry before abdication");
         
         // Execute abdication for setAdapterRegistry
@@ -469,26 +485,26 @@ contract DeployVaultV2WithMarketAdapter is Script {
     }
 
     /// @notice Set final role assignments for the vault
-    function setFinalRoleAssignments(VaultV2 vault, address owner, address curator, address sentinel)
+    function setFinalRoleAssignments(VaultV2 vault, address owner, address curator, address allocator, address sentinel)
         internal
     {
         address deployer = resolveDeployer();
-        if (deployer != owner) {
+        if (deployer != allocator) {
             vault.setIsAllocator(deployer, false);
-            vault.setIsAllocator(owner, true);
+            console.log("- Allocator role renounced by deployer");
+            vault.setIsAllocator(allocator, true);
+            console.log("- Allocator role granted to", allocator);
         }
         if (sentinel != address(0)) {
             vault.setIsSentinel(sentinel, true);
+            console.log("- Sentinel role granted to", sentinel);
         }
         vault.setCurator(curator);
+        console.log("- Curator role granted to", curator);
         vault.setOwner(owner);
+        console.log("- Owner role granted to", owner);
 
         console.log("- Final role assignments completed");
-        console.log("- Owner:", vault.owner());
-        console.log("- Curator:", vault.curator());
-        if (sentinel != address(0)) {
-            console.log("- Sentinel:", sentinel);
-        }
     }
 
     /// @notice Get the required dead deposit amount based on asset decimals
@@ -500,7 +516,8 @@ contract DeployVaultV2WithMarketAdapter is Script {
     }
 
     /// @notice Execute dead deposit to seed the vault with initial liquidity
-    /// @dev Always required for inflation attack protection. Amount is determined by asset decimals.
+    /// @dev Mints shares to 0xDEAD for inflation attack protection. The required share amount
+    ///      depends on loan token decimals and is verified against market dead supply shares.
     function executeDeadDeposit(VaultV2 vault, IMorpho morpho, Config memory config) internal {
         IERC20 asset = IERC20(config.loanToken);
         uint256 sharesAmount = getDeadDepositAmount(address(asset));
@@ -529,10 +546,8 @@ contract DeployVaultV2WithMarketAdapter is Script {
     ///      1. Looks up MarketParams from Morpho using idToMarketParams
     ///      2. Validates market params (loanToken matches asset, irm matches adaptiveCurveIrm)
     ///      3. Sets liquidityAdapterAndData with encoded MarketParams (required for allocate)
-    ///      4. Checks if market has dead deposit (>= required shares at 0xDEAD)
-    ///      5. If not, supplies to create dead deposit
-    ///      6. Configures collateral token cap
-    ///      7. Configures market cap
+    ///      4. Configures collateral token cap (absolute + 100% relative)
+    ///      5. Configures market cap (absolute + 100% relative)
     ///
     ///      IMPORTANT: liquidityAdapterAndData must be set with encoded MarketParams because
     ///      MorphoMarketV1AdapterV2.allocate() does: `abi.decode(data, (MarketParams))`
@@ -558,8 +573,8 @@ contract DeployVaultV2WithMarketAdapter is Script {
         console.log("- Oracle:          ", marketParams.oracle);
         console.log("- LLTV:            ", marketParams.lltv);
 
-        // KEY FIX: Set liquidityAdapterAndData with encoded MarketParams
-        // This is required because MorphoMarketV1AdapterV2.allocate() decodes the data as MarketParams
+        // Set liquidityAdapterAndData with encoded MarketParams.
+        // MorphoMarketV1AdapterV2.allocate() decodes liquidityData as MarketParams.
         bytes memory liquidityData = abi.encode(marketParams);
         vault.submit(abi.encodeCall(vault.setLiquidityAdapterAndData, (address(adapter), liquidityData)));
         vault.setLiquidityAdapterAndData(address(adapter), liquidityData);
@@ -734,7 +749,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
         require(vault.absoluteCap(collateralTokenId) == config.collateralTokenCap, "Vault collateralToken cap mismatch");
         require(vault.relativeCap(collateralTokenId) == WAD, "Vault collateralToken relative cap mismatch");
         bytes32 adapterId = keccak256(abi.encode("this", address(adapter)));
-        require(vault.absoluteCap(adapterId) == type(uint128).max, "Vault adapter cap mismatch");
+        require(vault.absoluteCap(adapterId) == MAX_UINT128, "Vault adapter cap mismatch");
         require(vault.relativeCap(adapterId) == WAD, "Vault adapter relative cap mismatch");
         MarketParams memory marketParams = IMorpho(adapter.morpho()).idToMarketParams(Id.wrap(config.marketId));
         bytes32 marketParamsId = keccak256(abi.encode("this/marketParams", address(adapter), marketParams));
@@ -742,7 +757,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
         require(vault.relativeCap(marketParamsId) == WAD, "Vault market relative cap mismatch");
         console.log("- Vault market-related params valid");
         // Dead deposit
-        // require(vault.balanceOf(DEAD_ADDRESS) > 0, "No dead deposit made");
+        require(vault.balanceOf(DEAD_ADDRESS) > 0, "No dead deposit made");
         console.log("- Vault dead deposit made");
         // Abdications
         require(vault.abdicated(IVaultV2.setAdapterRegistry.selector), "Vault adapterRegistry not abdicated");
@@ -782,11 +797,10 @@ contract DeployVaultV2WithMarketAdapter is Script {
         }
         console.log("- Vault permissions configured correctly");
         address deployer = resolveDeployer();
-        if (deployer != config.owner) {
-            require(vault.isAllocator(deployer), "Deployer didn't renounce allocator role");
-            require(vault.isSentinel(deployer), "Deployer didn't renounce sentinel role");
-            console.log("- Temporary permissions renounced by deployer");
+        if (deployer != config.allocator) {
+            require(!vault.isAllocator(deployer), "Deployer didn't renounce allocator role");
         }
+        console.log("- Temporary permissions renounced by deployer");
     }
 
     function resolveDeployer() internal view returns (address) {
