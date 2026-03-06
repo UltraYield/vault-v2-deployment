@@ -61,6 +61,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
     uint256 constant DEAD_DEPOSIT_HIGH_DECIMALS = 1e9; // For assets with >= 10 decimals
     uint256 constant DEAD_DEPOSIT_LOW_DECIMALS = 1e12; // For assets with <= 9 decimals
     uint8 constant DECIMALS_THRESHOLD = 10;
+    uint256 constant DEAD_DEPOSIT_AMOUNT = 1e6; // 1 unit for asset with 6 decimals
     uint256 constant WAD = 1e18; // 1 unit given 18 decimals
     uint128 constant MAX_UINT128 = type(uint128).max;
     address constant DEAD_ADDRESS = address(0xDEAD);
@@ -508,9 +509,15 @@ contract DeployVaultV2WithMarketAdapter is Script {
     }
 
     /// @notice Get the required dead deposit amount based on asset decimals
-    /// @dev Returns 1e9 for assets with >= 10 decimals, 1e12 for assets with <= 9 decimals
-    ///      This ensures sufficient protection against inflation attacks regardless of token decimals
+    /// @dev Returns hardcoded value of 1e6 and ensures that asset decimals value is equal to 6
     function getDeadDepositAmount(address asset) internal view returns (uint256) {
+        require(IERC20Metadata(asset).decimals() == 6, "Script assumes asset decimals is 6");
+        return DEAD_DEPOSIT_AMOUNT;
+    }
+
+    /// @notice Get the required dead deposit shares based on asset decimals
+    /// @dev Returns 1e9 for assets with >= 10 decimals, 1e12 for assets with <= 9 decimals
+    function getMinDeadShares(address asset) internal view returns (uint256) {
         uint8 decimals = IERC20Metadata(asset).decimals();
         return decimals >= DECIMALS_THRESHOLD ? DEAD_DEPOSIT_HIGH_DECIMALS : DEAD_DEPOSIT_LOW_DECIMALS;
     }
@@ -520,25 +527,23 @@ contract DeployVaultV2WithMarketAdapter is Script {
     ///      depends on loan token decimals and is verified against market dead supply shares.
     function executeDeadDeposit(VaultV2 vault, IMorpho morpho, Config memory config) internal {
         IERC20 asset = IERC20(config.loanToken);
-        uint256 sharesAmount = getDeadDepositAmount(address(asset));
-        console.log("- Dead deposit amount:", sharesAmount);
-        address depositor = resolveDeployer();
-
-        uint256 assetsRequired = vault.previewMint(sharesAmount);
-        console.log("- Assets required:", assetsRequired);
+        uint256 amount = getDeadDepositAmount(address(asset));
+        console.log("- Dead deposit amount:", amount);
 
         // Check deployer's balance
+        address depositor = resolveDeployer();
         uint256 balance = asset.balanceOf(depositor);
-        require(balance >= assetsRequired, "Insufficient token balance for dead deposit");
+        require(balance >= amount, "Insufficient token balance for dead deposit");
 
-        asset.approve(address(vault), assetsRequired);
-        vault.mint(sharesAmount, DEAD_ADDRESS);
-        console.log("- Vault dead deposit executed:", sharesAmount, "wei of shares to 0xDEAD");
+        asset.approve(address(vault), amount);
+        vault.deposit(amount, DEAD_ADDRESS);
+        console.log("- Vault dead deposit executed:", amount, "wei to 0xDEAD");
 
         // Check if market has sufficient dead deposit
+        uint256 minDeadShares = getMinDeadShares(address(asset));
         Position memory deadPosition = IMorpho(morpho).position(Id.wrap(config.marketId), DEAD_ADDRESS);
         uint256 deadSupplyShares = deadPosition.supplyShares;
-        require(deadSupplyShares >= sharesAmount, "Market does not have sufficient dead deposit");
+        require(deadSupplyShares >= minDeadShares, "Market does not have sufficient dead deposit");
     }
 
     /// @notice Configure the first market with liquidity adapter setup and cap configuration
