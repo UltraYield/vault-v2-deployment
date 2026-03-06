@@ -308,7 +308,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
         configureMarketAndLiquidityAdapter(deployedVaultV2, adapter, config);
 
         console.log("8. Execute dead deposit");
-        executeDeadDeposit(deployedVaultV2, IMorpho(adapter.morpho()), config);
+        executeDeadDeposit(deployedVaultV2, adapter, config);
 
         console.log("9. Set the fees for the vault");
         setFees(deployedVaultV2, config.performanceFee, config.managementFee, config.feeRecipient);
@@ -525,7 +525,7 @@ contract DeployVaultV2WithMarketAdapter is Script {
     /// @notice Execute dead deposit to seed the vault with initial liquidity
     /// @dev Mints shares to 0xDEAD for inflation attack protection. The required share amount
     ///      depends on loan token decimals and is verified against market dead supply shares.
-    function executeDeadDeposit(VaultV2 vault, IMorpho morpho, Config memory config) internal {
+    function executeDeadDeposit(VaultV2 vault, IMorphoMarketV1AdapterV2 adapter, Config memory config) internal {
         IERC20 asset = IERC20(config.loanToken);
         uint256 amount = getDeadDepositAmount(address(asset));
         console.log("- Dead deposit amount:", amount);
@@ -536,13 +536,16 @@ contract DeployVaultV2WithMarketAdapter is Script {
         require(balance >= amount, "Insufficient token balance for dead deposit");
 
         asset.approve(address(vault), amount);
-        vault.deposit(amount, DEAD_ADDRESS);
+        uint256 sharesMinted = vault.deposit(amount, DEAD_ADDRESS);
+        uint256 sharesBalance = vault.balanceOf(DEAD_ADDRESS);
+        uint256 deadSupplyShares = adapter.supplyShares(config.marketId);
         console.log("- Vault dead deposit executed:", amount, "wei to 0xDEAD");
+        console.log("- Shares minted:", sharesMinted);
+        console.log("- Shares balance:", sharesBalance);
+        console.log("- Dead supply shares:", deadSupplyShares);
 
         // Check if market has sufficient dead deposit
         uint256 minDeadShares = getMinDeadShares(address(asset));
-        Position memory deadPosition = IMorpho(morpho).position(Id.wrap(config.marketId), DEAD_ADDRESS);
-        uint256 deadSupplyShares = deadPosition.supplyShares;
         require(deadSupplyShares >= minDeadShares, "Market does not have sufficient dead deposit");
     }
 
